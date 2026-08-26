@@ -1,0 +1,23 @@
+# Logs and filter error files
+logs/
+*.log
+*.err
+mermaid-filter.err
+
+# Generated Mermaid PNG images
+pngs/
+
+# Generated document outputs (exclude root & subdirectories, but keep reference templates in refdoc/)
+*.docx
+*.odt
+!refdoc/custom_reference.docx
+!refdoc/custom_reference.odt
+
+# Temporary files & OS caches
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+*.tmp

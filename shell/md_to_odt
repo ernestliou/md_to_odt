@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# ==============================================================================
+#  md_to_odt Toolkit - Command Shortcut Alias
+#  Copyright (c) 2026 Ernest Liou. All Rights Reserved.
+#  Co-created by Ernest Liou & AI Assistant (Google DeepMind Antigravity)
+# ==============================================================================
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+"$SCRIPT_DIR/run_md_to_odt.sh" "$@"
