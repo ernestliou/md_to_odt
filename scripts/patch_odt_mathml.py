@@ -10,6 +10,8 @@ import os
 import sys
 import zipfile
 import xml.etree.ElementTree as ET
+import time
+import shutil
 
 # Register namespaces to preserve prefixes
 ET.register_namespace('office', 'urn:oasis:names:tc:opendocument:xmlns:office:1.0')
@@ -63,39 +65,192 @@ def map_math_char(c):
     if 0x1D552 <= o <= 0x1D56B:
         return chr(o - 0x1D552 + 97), "bold"
     
-    # Gaps and special characters in Script and Double-struck
-    # U+2130 ℰ (Script E) -> E
-    if o == 0x2130:
-        return "E", "italic"
-    # U+211B ℛ (Script R) -> R
-    if o == 0x211B:
-        return "R", "italic"
-    # U+210B ℋ (Script H) -> H
-    if o == 0x210B:
-        return "H", "italic"
-    # U+2110 ℐ (Script I) -> I
-    if o == 0x2110:
-        return "I", "italic"
-    # U+2112 ℒ (Script L) -> L
-    if o == 0x2112:
-        return "L", "italic"
-    # U+2115 ℕ (Double-struck N) -> N
-    if o == 0x2115:
-        return "N", "bold"
-    # U+211D ℝ (Double-struck R) -> R
-    if o == 0x211D:
-        return "R", "bold"
-    # U+2124 ℤ (Double-struck Z) -> Z
-    if o == 0x2124:
-        return "Z", "bold"
-    # U+2102 ℂ (Double-struck C) -> C
-    if o == 0x2102:
-        return "C", "bold"
-    # U+211A ℚ (Double-struck Q) -> Q
-    if o == 0x211A:
-        return "Q", "bold"
+    # 15. Bold Digits: 1D7CE - 1D7D7 -> 0-9
+    if 0x1D7CE <= o <= 0x1D7D7:
+        return chr(o - 0x1D7CE + 48), "bold"
+    # 16. Double-struck Digits: 1D7D8 - 1D7E1 -> 0-9
+    if 0x1D7D8 <= o <= 0x1D7E1:
+        return chr(o - 0x1D7D8 + 48), "bold"
+    # 17. Sans-serif Digits: 1D7E2 - 1D7EB -> 0-9
+    if 0x1D7E2 <= o <= 0x1D7EB:
+        return chr(o - 0x1D7E2 + 48), "normal"
+    # 18. Sans-serif Bold Digits: 1D7EC - 1D7F5 -> 0-9
+    if 0x1D7EC <= o <= 0x1D7F5:
+        return chr(o - 0x1D7EC + 48), "bold"
+    # 19. Monospace Digits: 1D7F6 - 1D7FF -> 0-9
+    if 0x1D7F6 <= o <= 0x1D7FF:
+        return chr(o - 0x1D7F6 + 48), "normal"
+
+    # Special letters in script / double-struck gaps
+    if o == 0x2130: return "E", "italic"
+    if o == 0x211B: return "R", "italic"
+    if o == 0x210B: return "H", "italic"
+    if o == 0x2110: return "I", "italic"
+    if o == 0x2112: return "L", "italic"
+    if o == 0x2115: return "N", "bold"
+    if o == 0x211D: return "R", "bold"
+    if o == 0x2124: return "Z", "bold"
+    if o == 0x2102: return "C", "bold"
+    if o == 0x211A: return "Q", "bold"
     
     return c, None
+
+# Problematic leading/trailing/isolated operators in StarMath that lack operands
+OP_SET = {
+    '+', '-', '−', '±', '∓',
+    '>', '<', '≥', '≤', '>=', '<=', '≠', '=', '≈', '∼', '~',
+    '×', '*', '·', '⋅', '/',
+    '|', '∥', '∣', '∤',
+    '∪', '∩', '∈', '∉', '⊂', '⊆', '⊃', '⊇', '⇒', '→', '↔', '↦',
+    '∑', '∏', '∫'
+}
+
+def clean_mathml_tree(root):
+    file_modified = False
+    
+    # 1. Remove unsupported mspace tags that cause ¿ in LibreOffice
+    to_remove = []
+    for parent in root.iter():
+        for child in list(parent):
+            if child.tag.endswith('mspace'):
+                to_remove.append((parent, child))
+    for parent, child in to_remove:
+        parent.remove(child)
+        file_modified = True
+
+    # 2. Merge multi-column mtable cells into single mtd per row to prevent column separator ¿ bugs
+    for mtr in root.iter():
+        if mtr.tag.endswith('mtr'):
+            mtds = [c for c in list(mtr) if c.tag.endswith('mtd')]
+            if len(mtds) > 1:
+                merged_children = []
+                for mtd in mtds:
+                    merged_children.extend(list(mtd))
+                    mtr.remove(mtd)
+                new_mtd = ET.SubElement(mtr, mtds[0].tag)
+                new_mtd.extend(merged_children)
+                file_modified = True
+
+    # 3. Sanitize superscripts and subscripts (msup, msub, msubsup)
+    # - Empty base (e.g. ^{\ast\ast\ast} p < 0.001 -> convert msup to mtext directly)
+    # - Asterisk operators in sup/sub (e.g. 0.001^{***})
+    # - Operator base (e.g. \|x\|^2 -> convert operator base to mtext)
+    for grand in root.iter():
+        for idx, child in enumerate(list(grand)):
+            tag = child.tag.split('}')[-1]
+            if tag in ('msup', 'msubsup') and len(child) >= 2:
+                base = child[0]
+                base_text = (base.text or '').strip()
+                # Check if base is completely empty
+                if not base_text and len(base) == 0:
+                    sup = child[-1]
+                    sup_text = ''.join(sup.itertext())
+                    new_elem = ET.Element('{http://www.w3.org/1998/Math/MathML}mtext')
+                    new_elem.text = sup_text
+                    grand.remove(child)
+                    grand.insert(idx, new_elem)
+                    file_modified = True
+                else:
+                    # Sanitize any asterisks in superscript to mtext
+                    sup = child[-1]
+                    for elem in sup.iter():
+                        elem_tag = elem.tag.split('}')[-1]
+                        if elem_tag in ('mo', 'mi') and elem.text and '*' in elem.text:
+                            elem.tag = elem.tag.replace(elem_tag, 'mtext')
+                            file_modified = True
+                    # If base is an operator delimiter (like ∥ or |), convert base to mtext
+                    base_tag = base.tag.split('}')[-1]
+                    if base_tag == 'mo' and base.text and base.text.strip() in ('∥', '|', '∣'):
+                        base.tag = base.tag.replace('mo', 'mtext')
+                        file_modified = True
+
+    # 4. Convert all standalone vertical bars / norms (| and ∥) to mtext
+    for elem in root.iter():
+        elem_tag = elem.tag.split('}')[-1]
+        if elem_tag == 'mo' and elem.text and elem.text.strip() in ('|', '∥', '∣'):
+            elem.tag = elem.tag.replace('mo', 'mtext')
+            file_modified = True
+
+    # 5. Convert standalone braces { and } to mtext to prevent StarMath grouping bugs
+    for elem in root.iter():
+        elem_tag = elem.tag.split('}')[-1]
+        if elem_tag == 'mo' and elem.text and elem.text.strip() in ('{', '}'):
+            elem.tag = elem.tag.replace('mo', 'mtext')
+            file_modified = True
+
+    # 6. Sanitize standalone slash operators (<mo>/</mo>) into <mtext>/</mtext>
+    for parent in root.iter():
+        tag = parent.tag.split('}')[-1]
+        if tag != 'mfrac':
+            for child in list(parent):
+                child_tag = child.tag.split('}')[-1]
+                if child_tag == 'mo' and child.text and child.text.strip() == '/':
+                    child.tag = child.tag.replace('mo', 'mtext')
+                    file_modified = True
+
+    # 7. Sanitize single-child formulas with solitary operators (e.g. <math><mi>×</mi></math>)
+    top_children = list(root)
+    if len(top_children) == 1:
+        c = top_children[0]
+        c_tag = c.tag.split('}')[-1]
+        if c_tag in ('mo', 'mi') and c.text and c.text.strip() in OP_SET:
+            c.tag = c.tag.replace(c_tag, 'mtext')
+            file_modified = True
+        elif c_tag == 'mrow' and len(c) == 1:
+            gc = c[0]
+            gc_tag = gc.tag.split('}')[-1]
+            if gc_tag in ('mo', 'mi') and gc.text and gc.text.strip() in OP_SET:
+                gc.tag = gc.tag.replace(gc_tag, 'mtext')
+                file_modified = True
+
+    # 8. Sanitize leading / trailing operators in math, mrow, mtd
+    for parent in root.iter():
+        tag = parent.tag.split('}')[-1]
+        if tag in ('math', 'mrow', 'mtd'):
+            children = list(parent)
+            if children:
+                first = children[0]
+                first_tag = first.tag.split('}')[-1]
+                if first_tag in ('mo', 'mi') and first.text and first.text.strip() in OP_SET:
+                    first.tag = first.tag.replace(first_tag, 'mtext')
+                    file_modified = True
+                if len(children) > 1:
+                    last = children[-1]
+                    last_tag = last.tag.split('}')[-1]
+                    if last_tag in ('mo', 'mi') and last.text and last.text.strip() in OP_SET:
+                        last.tag = last.tag.replace(last_tag, 'mtext')
+                        file_modified = True
+
+    # 9. Normalize mathvariant, map math unicode alphanumerics & bold digits
+    for elem in root.iter():
+        mv = elem.get('mathvariant')
+        if mv and mv not in ('bold', 'italic', 'normal'):
+            if 'bold' in mv or 'double-struck' in mv:
+                elem.set('mathvariant', 'bold')
+            else:
+                elem.set('mathvariant', 'italic')
+            file_modified = True
+
+        tag_name = elem.tag.split('}')[-1]
+        if tag_name in ('mi', 'mn') and elem.text:
+            original_text = elem.text
+            new_chars = []
+            last_variant = None
+            
+            for char in original_text:
+                mapped_char, variant = map_math_char(char)
+                new_chars.append(mapped_char)
+                if variant:
+                    last_variant = variant
+            
+            new_text = "".join(new_chars)
+            if new_text != original_text:
+                elem.text = new_text
+                if last_variant:
+                    elem.set("mathvariant", last_variant)
+                file_modified = True
+
+    return file_modified
 
 def patch_mathml_in_odt(odt_path):
     if not os.path.exists(odt_path):
@@ -131,91 +286,7 @@ def patch_mathml_in_odt(odt_path):
                         xml_data = zin.read(filename)
                         root = ET.fromstring(xml_data)
                         
-                        # Clean all elements in MathML root
-                        file_modified = False
-                        # 1. Remove unsupported mspace tags that cause ¿ inverted question marks in LibreOffice
-                        to_remove = []
-                        for parent in root.iter():
-                            for child in list(parent):
-                                if child.tag.endswith('mspace'):
-                                    to_remove.append((parent, child))
-                        for parent, child in to_remove:
-                            parent.remove(child)
-                            file_modified = True
-
-                        # 2. Merge multi-column mtable cells into single mtd per row to prevent LibreOffice mtable column separator ¿ bugs
-                        for mtr in root.iter():
-                            if mtr.tag.endswith('mtr'):
-                                mtds = [c for c in list(mtr) if c.tag.endswith('mtd')]
-                                if len(mtds) > 1:
-                                    merged_children = []
-                                    for mtd in mtds:
-                                        merged_children.extend(list(mtd))
-                                        mtr.remove(mtd)
-                                    new_mtd = ET.SubElement(mtr, mtds[0].tag)
-                                    new_mtd.extend(merged_children)
-                                    file_modified = True
-
-                        # 3. Sanitize superscript asterisk operators (* inside msup or msubsup)
-                        for parent in root.iter():
-                            tag = parent.tag.split('}')[-1]
-                            if tag in ('msup', 'msubsup') and len(parent) >= 2:
-                                sup = parent[-1]
-                                sup_tag = sup.tag.split('}')[-1]
-                                if sup_tag == 'mo' and sup.text == '*':
-                                    sup.tag = sup.tag.replace('mo', 'mtext')
-                                    file_modified = True
-
-                        # 4. Sanitize standalone slash operators (<mo>/</mo>) into <mtext>/</mtext>
-                        for parent in root.iter():
-                            tag = parent.tag.split('}')[-1]
-                            if tag != 'mfrac':
-                                for child in list(parent):
-                                    child_tag = child.tag.split('}')[-1]
-                                    if child_tag == 'mo' and child.text and child.text.strip() == '/':
-                                        child.tag = child.tag.replace('mo', 'mtext')
-                                        file_modified = True
-
-                        # 5. Sanitize leading operators (+, -, >, <) at the start of a formula or mrow
-                        for parent in root.iter():
-                            tag = parent.tag.split('}')[-1]
-                            if tag in ('math', 'mrow', 'mtd'):
-                                children = list(parent)
-                                if children:
-                                    first = children[0]
-                                    first_tag = first.tag.split('}')[-1]
-                                    if first_tag == 'mo' and first.text and first.text.strip() in ('+', '-', '>', '<', '>=', '<='):
-                                        first.tag = first.tag.replace('mo', 'mtext')
-                                        file_modified = True
-
-                        for elem in root.iter():
-                            mv = elem.get('mathvariant')
-                            if mv and mv not in ('bold', 'italic', 'normal'):
-                                if 'bold' in mv or 'double-struck' in mv:
-                                    elem.set('mathvariant', 'bold')
-                                else:
-                                    elem.set('mathvariant', 'italic')
-                                file_modified = True
-
-                            tag_name = elem.tag.split('}')[-1]
-                            if tag_name == 'mi' and elem.text:
-                                original_text = elem.text
-                                new_chars = []
-                                last_variant = None
-                                
-                                for char in original_text:
-                                    mapped_char, variant = map_math_char(char)
-                                    new_chars.append(mapped_char)
-                                    if variant:
-                                        last_variant = variant
-                                
-                                new_text = "".join(new_chars)
-                                if new_text != original_text:
-                                    elem.text = new_text
-                                    if last_variant:
-                                        elem.set("mathvariant", last_variant)
-                                    file_modified = True
-                                    
+                        file_modified = clean_mathml_tree(root)
                         if file_modified:
                             new_xml_data = ET.tostring(root, encoding='utf-8')
                             zout.writestr(item, new_xml_data)
@@ -242,9 +313,6 @@ def patch_mathml_in_odt(odt_path):
                 pass
         print(f"Error patching MathML: {e}")
 
-import time
-import shutil
-
 def safe_replace_file(src, dst, max_retries=10, delay=0.3):
     for attempt in range(max_retries):
         try:
@@ -264,4 +332,3 @@ if __name__ == "__main__":
         print("Usage: python patch_odt_mathml.py <path_to_odt>")
         sys.exit(1)
     patch_mathml_in_odt(sys.argv[1])
-

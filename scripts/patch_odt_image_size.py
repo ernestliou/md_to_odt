@@ -14,9 +14,9 @@ import xml.etree.ElementTree as ET
 
 # Default max image dimensions in points (pt) for A4 paper with standard margins (2.5cm)
 # Printable A4 width: 21.0cm - 5.0cm = 16.0cm ~ 453.5pt -> Limit to 440.0pt (15.52cm)
-# Printable A4 max height for image + caption to stay on single page: ~380.0pt (13.40cm)
+# Printable A4 max height for image + caption: ~540.0pt (19.05cm)
 MAX_IMAGE_WIDTH_PT = 440.0
-MAX_IMAGE_HEIGHT_PT = 380.0
+MAX_IMAGE_HEIGHT_PT = 540.0
 
 def parse_dimension(dim_str):
     if not dim_str:
