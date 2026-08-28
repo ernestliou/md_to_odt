@@ -188,6 +188,35 @@ def clean_mathml_tree(root):
                     child.tag = child.tag.replace('mo', 'mtext')
                     file_modified = True
 
+    # 6b. Sanitize mfrac with long text in numerator/denominator into inline slash (prevents table overflow)
+    for grand in root.iter():
+        for idx, child in enumerate(list(grand)):
+            if child.tag.endswith('mfrac') and len(child) >= 2:
+                num = child[0]
+                den = child[1]
+                num_text = ''.join(num.itertext()).strip()
+                den_text = ''.join(den.itertext()).strip()
+                if len(num_text) > 12 or len(den_text) > 12:
+                    new_mrow = ET.Element('{http://www.w3.org/1998/Math/MathML}mrow')
+                    if len(list(num)) > 0:
+                        new_mrow.extend(list(num))
+                    else:
+                        t_elem = ET.Element('{http://www.w3.org/1998/Math/MathML}mtext')
+                        t_elem.text = num_text
+                        new_mrow.append(t_elem)
+                    slash_mo = ET.Element('{http://www.w3.org/1998/Math/MathML}mo')
+                    slash_mo.text = '/'
+                    new_mrow.append(slash_mo)
+                    if len(list(den)) > 0:
+                        new_mrow.extend(list(den))
+                    else:
+                        t_elem = ET.Element('{http://www.w3.org/1998/Math/MathML}mtext')
+                        t_elem.text = den_text
+                        new_mrow.append(t_elem)
+                    grand.remove(child)
+                    grand.insert(idx, new_mrow)
+                    file_modified = True
+
     # 7. Sanitize single-child formulas with solitary operators (e.g. <math><mi>×</mi></math>)
     top_children = list(root)
     if len(top_children) == 1:
